@@ -27,7 +27,7 @@ from lora_check.lint import LocalSource, lint_adapter  # noqa: E402
 from lora_check.probes import builtin_probes  # noqa: E402
 from lora_check.reference import compute_fingerprint  # noqa: E402
 from lora_check.sim import running_server  # noqa: E402
-from lora_check.verify import FAIL, PASS, VerifyConfig, VerifyReport, run_verify  # noqa: E402
+from lora_check.verify import FAIL, PASS, VerifyConfig, VerifyReport, run_verify, run_verify_merged  # noqa: E402
 from tests.peft_server import PeftApp  # noqa: E402
 
 pytestmark = pytest.mark.realpeft
@@ -225,6 +225,28 @@ def test_verify_float64_server_within_tolerance(
     report = _verify(PeftApp(BASE, adapters, dtype="float64"), fingerprint)
     assert report.verdict == PASS
     assert report.base.checks["reference"].evidence["base_offset"] < 1e-3
+
+
+def test_verify_merged_model_real_server(
+    fingerprint: Fingerprint, adapters: dict[str, str], tmp_path: Path
+) -> None:
+    """`merge_and_unload()` output, served on its own, matches the fingerprint."""
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    base = AutoModelForCausalLM.from_pretrained(BASE)
+    merged = peft.PeftModel.from_pretrained(base, adapters["plain"]).merge_and_unload()
+    merged.save_pretrained(str(tmp_path / "merged"))
+    AutoTokenizer.from_pretrained(BASE).save_pretrained(str(tmp_path / "merged"))
+    config = VerifyConfig(probes=PROBES, fingerprint=fingerprint)
+    for served, adapter, expected in (
+        (str(tmp_path / "merged"), "plain", "match"),
+        (str(tmp_path / "merged"), "other", "wrong-adapter"),
+        (BASE, "plain", "adapter-ignored"),
+    ):
+        # PeftApp needs an adapter to load; only its base model is asked.
+        with running_server(PeftApp(served, {"unused": adapters["other"]})) as url:
+            report = run_verify_merged(Client(url), config, adapter, served)
+        assert _check(report, served, "reference").evidence["cause"] == expected
 
 
 def test_lint_on_real_peft_adapter(adapters: dict[str, str]) -> None:

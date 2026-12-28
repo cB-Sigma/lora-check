@@ -21,6 +21,7 @@ observed on a running SGLang.
 | `lora_bias`, base-modifying `init_lora_weights`, aLoRA, `layer_replication`, BD-LoRA and QALoRA were loaded without error and served wrong up to v0.31.0; the rejection is present at tag v0.32.0 and later | the same file at those tags; [#60223](https://github.com/vllm-project/vllm/issues/60223) |
 | Text-only module names (`model.layers.*`) are mapped onto the language model of multimodal wrappers from tag v0.33.0 | [`model_manager.py`](https://github.com/vllm-project/vllm/blob/main/vllm/lora/model_manager.py); [#62224](https://github.com/vllm-project/vllm/pull/62224) |
 | An adapter that applies no weights still activates; vLLM writes a debug-level message | `model_manager.py`; [#55310](https://github.com/vllm-project/vllm/pull/55310) |
+| `--lora-target-modules` is an allowlist of module names; LoRA on embeddings and `lm_head` is off unless `--enable-lora-embedding-modules` or an explicit list turns it on | [LoRA docs](https://docs.vllm.ai/en/latest/features/lora.html), `vllm/config/lora.py` |
 | Static LoRA mode for MoE models with data parallelism: `dp_manager.py` is present from tag v0.36.0 | [#73030](https://github.com/vllm-project/vllm/pull/73030) |
 | Per-module `rank_pattern`/`alpha_pattern` scaling: absent from `peft_helper.py` at tags v0.30.0 and v0.31.0, present at v0.32.0 and later | the same file at those tags; [#59799](https://github.com/vllm-project/vllm/issues/59799) |
 | rsLoRA is read (`use_rslora`) on main; it was not supported in 0.6.4.post1 | `peft_helper.py`; [#10798](https://github.com/vllm-project/vllm/issues/10798) |
@@ -46,6 +47,10 @@ Notes on reading them fairly:
 - #34186 was closed on 2026-11-30 and #61453 on 2026-12-15, each with a comment
   naming the pull requests that resolve it. We read those pull requests'
   descriptions; we did not reproduce either bug or its fix.
+- The advice for a failed STABLE check (`--enforce-eager`, one data-parallel
+  replica) comes from [#67786](https://github.com/vllm-project/vllm/issues/67786),
+  which did not occur with `enforce_eager`, and #61453, which needs more than
+  one replica. Both are closed.
 - #59799 and #41754 were still open on 2026-12-28. For #59799 per-module
   scaling is in the source from v0.32.0.
 

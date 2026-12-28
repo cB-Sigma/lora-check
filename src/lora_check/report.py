@@ -18,6 +18,10 @@ def _cell(report: ModelReport, check: str) -> str:
     return result.status
 
 
+def _models(report: VerifyReport) -> list[ModelReport]:
+    return [*report.adapters, *([report.base] if report.has_base else [])]
+
+
 def _table(rows: list[list[str]]) -> list[str]:
     widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
     return ["  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)).rstrip() for row in rows]
@@ -31,20 +35,25 @@ def verify_text(report: VerifyReport, label: str | None = None, verbose: bool = 
     """
     lines = [
         f"lora-check {__version__} - verify {label or report.endpoint}",
-        f"base model: {report.base.name}   adapters: {len(report.adapters)}   "
+        f"base model: {report.base.name if report.has_base else '(not given)'}   adapters: {len(report.adapters)}   "
         f"probes: {report.probes} x {report.repeats} repeats   requests: {report.requests}",
-        f"run-to-run noise (mean |dlogprob|, p90): base {report.base.noise:.4f}"
-        + "".join(f", {a.name} {a.noise:.4f}" for a in report.adapters),
+        "run-to-run noise (mean |dlogprob|, p90): "
+        + ", ".join(
+            [
+                *([f"base {report.base.noise:.4f}"] if report.has_base else []),
+                *(f"{a.name} {a.noise:.4f}" for a in report.adapters),
+            ]
+        ),
         "",
     ]
     header = ["MODEL", *[c.upper() for c in CHECKS], "VERDICT"]
     rows = [header]
-    for rep in [*report.adapters, report.base]:
+    for rep in _models(report):
         name = f"{rep.name} (base)" if rep.is_base else rep.name
         rows.append([name, *[_cell(rep, c) for c in CHECKS], rep.verdict])
     lines.extend(_table(rows))
     lines.append("")
-    for rep in [*report.adapters, report.base]:
+    for rep in _models(report):
         shown = [c for c in rep.checks.values() if c.status != SKIP]
         if not shown or (rep.verdict == "PASS" and not verbose):
             continue
@@ -60,6 +69,18 @@ def verify_text(report: VerifyReport, label: str | None = None, verbose: bool = 
                     subsequent_indent=" " * 18,
                 )
             )
+        if rep.advice:
+            lines.append("  what to try")
+        for hint in rep.advice:
+            lines.extend(
+                textwrap.wrap(
+                    f"{'known ' if hint.certain else 'likely'}  {hint.text}",
+                    98,
+                    initial_indent="    ",
+                    subsequent_indent=" " * 12,
+                    break_on_hyphens=False,
+                )
+            )
     if report.notes:
         lines.append("")
         lines.extend(f"note: {note}" for note in report.notes)
@@ -70,27 +91,31 @@ def verify_text(report: VerifyReport, label: str | None = None, verbose: bool = 
 
 def verify_markdown(report: VerifyReport, label: str | None = None) -> str:
     """Markdown verify report, suitable for a CI job summary."""
+    base = f"`{report.base.name}`" if report.has_base else "not given"
     lines = [
         f"## lora-check verify: {report.verdict}",
         "",
-        f"Endpoint `{label or report.endpoint}`, base model `{report.base.name}`, "
+        f"Endpoint `{label or report.endpoint}`, base model {base}, "
         f"{report.probes} probes x {report.repeats} repeats, {report.requests} requests.",
         "",
         "| Model | " + " | ".join(c.capitalize() for c in CHECKS) + " | Verdict |",
         "|---|" + "---|" * (len(CHECKS) + 1),
     ]
-    for rep in [*report.adapters, report.base]:
+    for rep in _models(report):
         name = f"`{rep.name}` (base)" if rep.is_base else f"`{rep.name}`"
         cells = " | ".join(_cell(rep, c) for c in CHECKS)
         lines.append(f"| {name} | {cells} | **{rep.verdict}** |")
     lines.append("")
-    for rep in [*report.adapters, report.base]:
+    for rep in _models(report):
         shown = [c for c in rep.checks.values() if c.status != SKIP]
         if not shown:
             continue
         lines.append(f"### `{rep.name}`: {rep.verdict}")
         lines.append("")
         lines.extend(f"- **{check.name}** {check.status}: {check.summary}" for check in shown)
+        if rep.advice:
+            lines.extend(["", "What to try:", ""])
+            lines.extend(f"- *{'known' if h.certain else 'likely'}*: {h.text}" for h in rep.advice)
         lines.append("")
     lines.extend(f"> {note}" for note in report.notes)
     return "\n".join(lines).rstrip() + "\n"

@@ -22,9 +22,10 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
+from lora_check.advice import Case, Hint, advise
 from lora_check.client import Client, EndpointError, ModelInfo
 from lora_check.dist import (
     Dist,
@@ -62,6 +63,8 @@ class VerifyConfig:
     adapter_model_format: str = "{adapter}"
     """How an adapter is addressed in the ``model`` field.  vLLM uses the
     adapter name; SGLang documents ``{base}:{adapter}``."""
+    engine: str = "vllm"
+    """Whose options the advice names: ``vllm``, ``sglang`` or ``openai``."""
     repeats: int = 3
     concurrency: int = 8
     noise_multiplier: float = 3.0
@@ -103,6 +106,7 @@ class ModelReport:
     is_base: bool
     noise: float = 0.0
     checks: dict[str, CheckResult] = field(default_factory=dict)
+    advice: list[Hint] = field(default_factory=list)
 
     @property
     def verdict(self) -> str:
@@ -119,6 +123,7 @@ class ModelReport:
             "verdict": self.verdict,
             "noise": round(self.noise, 6),
             "checks": {name: check.to_json() for name, check in self.checks.items()},
+            "advice": [hint.to_json() for hint in self.advice],
         }
 
 
@@ -134,6 +139,8 @@ class VerifyReport:
     requests: int
     api: str
     notes: list[str] = field(default_factory=list)
+    has_base: bool = True
+    """False when a merged model was checked without the original model."""
 
     @property
     def verdict(self) -> str:
@@ -162,7 +169,7 @@ class VerifyReport:
             "repeats": self.repeats,
             "requests": self.requests,
             "api": self.api,
-            "base": self.base.to_json(),
+            "base": self.base.to_json() if self.has_base else None,
             "adapters": [a.to_json() for a in self.adapters],
             "notes": self.notes,
         }
@@ -221,6 +228,7 @@ class _Samples:
     """Everything observed for one model."""
 
     model_id: str
+    client: Client | None = None  # when served elsewhere than the endpoint under test
     isolated: dict[str, list[Dist]] = field(default_factory=dict)
     burst: dict[str, Dist] = field(default_factory=dict)
     sequential: dict[str, tuple[Dist, str]] = field(default_factory=dict)  # (answer, predecessor)
@@ -290,6 +298,8 @@ class _Run:
             model_id = config.adapter_model_format.format(base=base, adapter=name)
             self.samples[name] = _Samples(model_id=model_id)
         self.notes: list[str] = []
+        self.merged = False
+        self.roots: dict[str, str | None] = {}
 
     # -- helpers -----------------------------------------------------------
 
@@ -301,7 +311,8 @@ class _Run:
         return [name for name, s in self.samples.items() if s.error is None]
 
     def _ask(self, name: str, probe: Probe, salt: str | None = None) -> Dist:
-        return self.client.next_token(self.samples[name].model_id, probe.prompt, cache_salt=salt)
+        s = self.samples[name]
+        return (s.client or self.client).next_token(s.model_id, probe.prompt, cache_salt=salt)
 
     def _asker(self, name: str) -> Callable[[Probe], Dist]:
         def ask(probe: Probe) -> Dist:
@@ -324,7 +335,7 @@ class _Run:
     def collect(self) -> None:
         probes = self.cfg.probes
         self._say(
-            f"phase 1/4: isolated answers ({len(self.samples)} models x {len(probes)} probes x {self.cfg.repeats})"
+            f"{'phase 1/4: ' if self.cfg.interleave else ''}isolated answers ({len(self.samples)} models x {len(probes)} probes x {self.cfg.repeats})"
         )
         for name, s in self.samples.items():
             try:
@@ -337,7 +348,7 @@ class _Run:
                 continue
             s.within = {pid: max_within_distance(group) for pid, group in s.isolated.items()}
             s.noise = percentile(list(s.within.values()), 90.0)
-        if self.samples[self.base].error is not None:
+        if self.base in self.samples and self.samples[self.base].error is not None:
             raise EndpointError(f"base model {self.base!r} failed: {self.samples[self.base].error}")
 
         if not self.cfg.interleave:
@@ -425,7 +436,8 @@ class _Run:
                 FAIL,
                 f"indistinguishable from the base model on all {n} probes "
                 f"(max distance {cmp.top:.4f} <= threshold {cmp.threshold:.4f}, no consistent "
-                f"difference across repeats): the adapter has no effect",
+                f"difference across repeats): the adapter "
+                f"{'was not merged into this model' if self.merged else 'has no effect'}",
                 evidence,
             )
         if cmp.differ < self.cfg.weak_fraction * n:
@@ -628,15 +640,17 @@ class _Run:
                 SKIP,
                 f"fingerprint has no adapter {ref_name!r} (it has: {known}); use --map {name}=<name>",
             )
+        base = self.samples.get(self.base)
         outcome = compare_to_reference(
             fingerprint,
             ref_name,
             self.samples[name].isolated,
-            self.samples[self.base].isolated,
-            noise=max(self.samples[name].noise, self.samples[self.base].noise),
+            base.isolated if base else None,
+            noise=max(self.samples[name].noise, base.noise if base else 0.0),
             abs_tolerance=self.cfg.reference_tolerance,
             noise_multiplier=self.cfg.noise_multiplier,
             scale_tolerance=self.cfg.scale_tolerance,
+            merged=self.merged,
         )
         return CheckResult("reference", outcome.status, outcome.summary, outcome.evidence())
 
@@ -676,6 +690,40 @@ class _Run:
             evidence,
         )
 
+    def advice(self, name: str, checks: dict[str, CheckResult]) -> list[Hint]:
+        failed = {
+            c.name: str(c.evidence.get("cause", "")) for c in checks.values() if c.status == FAIL
+        }
+        reference = checks.get("reference")
+        if reference is not None and reference.status == WARN:
+            failed["reference"] = str(reference.evidence.get("cause", ""))
+        if not failed:
+            return []
+        case = Case(
+            name=name,
+            engine=self.cfg.engine,
+            merged=self.merged,
+            failed=failed,
+            root=self.roots.get(name),
+        )
+        ref_name = self.cfg.name_map.get(name, name)
+        if self.cfg.fingerprint is not None and ref_name in self.cfg.fingerprint.adapters:
+            case.config = self.cfg.fingerprint.adapters[ref_name].config
+            case.effect = mean(self.cfg.fingerprint.sensitivity(ref_name).values())
+        if reference is not None and reference.evidence.get("candidates"):
+            best = reference.evidence["candidates"][0]
+            if best["kind"] == "variant":
+                case.variant = best["label"].partition("'")[2].rstrip("'")
+                if case.variant.startswith("scale="):
+                    case.scale = float(case.variant.removeprefix("scale="))
+            elif best["kind"] == "adapter":
+                case.match = best["label"].partition("'")[2].rstrip("'")
+            if case.scale is None:
+                case.scale = reference.evidence.get("fitted_scale")
+        if "distinct" in failed:
+            case.twins = {t: self.roots.get(t) for t in checks["distinct"].evidence["twins"]}
+        return advise(case)
+
     # -- assembly ----------------------------------------------------------
 
     def report(self) -> VerifyReport:
@@ -698,6 +746,7 @@ class _Run:
                 rep.checks["stable"] = self.check_stable(name)
                 rep.checks["cache"] = self.check_cache(name)
                 rep.checks["reference"] = self.check_reference(name)
+                rep.advice = self.advice(name, rep.checks)
             adapters.append(rep)
         if self.cfg.fingerprint is None:
             self.notes.append(
@@ -727,6 +776,7 @@ def run_verify(client: Client, config: VerifyConfig) -> VerifyReport:
         models = client.list_models()
     base, adapters = discover(models, config.base_model, config.adapters)
     run = _Run(client, config, base, adapters)
+    run.roots = {m.id: m.root for m in models}
     fingerprint = config.fingerprint
     if fingerprint is not None:
         if fingerprint.api != client.api:
@@ -741,3 +791,104 @@ def run_verify(client: Client, config: VerifyConfig) -> VerifyReport:
             )
     run.collect()
     return run.report()
+
+
+def _only_model(client: Client, wanted: str | None, option: str) -> str:
+    """The model to ask for: ``wanted``, or the server's single non-adapter model."""
+    if wanted:
+        return wanted
+    ids = [m.id for m in client.list_models() if not m.is_adapter]
+    if len(ids) != 1:
+        raise EndpointError(
+            f"{client.base_url} serves {len(ids)} models ({', '.join(ids) or 'none'}); "
+            f"name the one to use with {option}"
+        )
+    return ids[0]
+
+
+def run_verify_merged(
+    client: Client,
+    config: VerifyConfig,
+    adapter: str,
+    served: str | None = None,
+    base_client: Client | None = None,
+) -> VerifyReport:
+    """Check a model that has ``adapter`` merged into its weights.
+
+    ``adapter`` is the name inside ``config.fingerprint`` and ``served`` the
+    model id on the endpoint (default: its only model).  ``base_client``
+    points at a server with the original, unmerged model.  It is optional, but
+    without it rounding cannot be told from a small merge error.
+    """
+    fingerprint = config.fingerprint
+    if fingerprint is None and base_client is None:
+        raise EndpointError(
+            "checking a merged model needs a fingerprint, the original model or both"
+        )
+    if fingerprint is not None and adapter not in fingerprint.adapters:
+        known = ", ".join(sorted(fingerprint.adapters)) or "none"
+        raise EndpointError(f"the fingerprint has no adapter {adapter!r} (it has: {known})")
+    if not config.probes:
+        raise EndpointError("no probes to send")
+    if config.repeats < 2:
+        raise EndpointError("--repeats must be at least 2 to measure run-to-run noise")
+    model = _only_model(client, served, "--merged SERVED=NAME")
+    original = ""
+    if base_client is not None:
+        original = _only_model(base_client, config.base_model, "--base-model")
+        if original == model and base_client.base_url == client.base_url:
+            raise EndpointError(f"{model!r} is both the merged and the original model")
+    label = f"{original} (original)" if original == model else original
+    # One model per server: there is no other adapter to mix up or leak from.
+    config = replace(
+        config,
+        adapter_model_format="{adapter}",
+        name_map={model: adapter},
+        interleave=False,
+        cache_salt=False,
+    )
+    run = _Run(client, config, label, [model])
+    run.merged = True
+    if base_client is None:
+        del run.samples[label]
+        run.notes.append(
+            "No original model: small merge errors cannot be told from rounding (--base-server)."
+        )
+    else:
+        run.samples[label] = _Samples(model_id=original, client=base_client)
+    if fingerprint is not None and fingerprint.api != client.api:
+        run.notes.append(
+            f"fingerprint was computed for the {fingerprint.api!r} API but the endpoint is probed "
+            f"through {client.api!r}; prompts may be templated differently."
+        )
+    run.collect()
+
+    sample = run.samples[model]
+    merged = ModelReport(name=model, model_id=model, is_base=False, noise=sample.noise)
+    if sample.error is not None:
+        merged.checks["applied"] = CheckResult("applied", ERROR, f"requests failed: {sample.error}")
+    else:
+        if base_client is not None:
+            merged.checks["applied"] = run.check_applied(model)
+        merged.checks["reference"] = run.check_reference(model)
+        merged.advice = run.advice(model, merged.checks)
+    base = ModelReport(name=label, model_id=original, is_base=True)
+    if base_client is not None:
+        base.noise = run.samples[label].noise
+        base.checks["reference"] = run.check_base_reference()
+    if fingerprint is None:
+        run.notes.append(
+            "No fingerprint: PASS means the model differs from the original, "
+            "not that the right adapter was merged at the right strength."
+        )
+    return VerifyReport(
+        endpoint=client.base_url,
+        base=base,
+        adapters=[merged],
+        probes=len(config.probes),
+        repeats=config.repeats,
+        requests=client.request_count + (base_client.request_count if base_client else 0),
+        api=client.api,
+        notes=run.notes,
+        has_base=base_client is not None,
+    )

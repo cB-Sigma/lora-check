@@ -3,6 +3,8 @@
 **Find out whether your inference server is really applying the LoRA adapter you asked for.**
 
 [![CI](https://github.com/cb-Sigma/lora-check/actions/workflows/ci.yml/badge.svg)](https://github.com/cb-Sigma/lora-check/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/lora-check.svg)](https://pypi.org/project/lora-check/)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25702709.svg)](https://doi.org/10.5281/zenodo.25702709)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/cb-Sigma/lora-check/blob/main/LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13%20%7C%203.14-blue.svg)](https://github.com/cb-Sigma/lora-check/blob/main/pyproject.toml)
 
@@ -13,7 +15,9 @@ previous request was. Nothing crashes and nothing is logged. `lora-check` is a
 small CLI that catches this from the outside:
 
 - **`verify`** probes a live OpenAI-compatible endpoint with next-token
-  log-probabilities and gives each adapter a verdict you can gate CI on.
+  log-probabilities and gives each adapter a verdict you can gate CI on. When
+  one fails, it lists likely reasons and what to try. With `--merged` it checks
+  a model that has the adapter merged into its weights.
 - **`fingerprint`** records what base and base+adapter *should* answer
   (transformers + PEFT), so `verify` can say not only "applied" but "applied
   correctly", and name the likely cause when it is not.
@@ -50,6 +54,10 @@ same server, holding six adapters, four of them broken on purpose:
 | one served at a quarter of its strength | loaded | **FAIL**: "applied at 0.25x its intended scale" |
 | two served under each other's names | loaded | **FAIL**: "swapped or mis-routed" |
 
+For the ignored adapter it also said what to try first: the server's
+`--lora-target-modules` must include `down_proj`. We followed the advice for all
+four, and all six adapters then passed.
+
 The last two rows need a reference fingerprint. The setup is small: a 135M
 model on a CPU build of vLLM, adapters with random weights, and the last two
 faults made by hand. The full output, limits and a script to repeat it are in
@@ -65,7 +73,7 @@ the code.
 <!-- BEGIN demo-verify -->
 ```text
 $ lora-check verify --demo
-lora-check 0.1.0 - verify demo://mixed (simulated server)
+lora-check 0.2.0 - verify demo://mixed (simulated server)
 base model: toy-base   adapters: 5   probes: 24 x 3 repeats   requests: 876
 run-to-run noise (mean |dlogprob|, p90): base 0.0030, sql-gen 0.0030, support-bot 0.0030, summarizer 0.0031, legal-v1 0.0031, legal-v2 0.0032
 
@@ -83,16 +91,38 @@ support-bot: FAIL
                   effect
   reference FAIL  endpoint matches the BASE model (d=0.0016), not the adapter (d=0.5333 to the
                   reference): the adapter is loaded but ignored
+  what to try
+    known   The adapter file is fine: under PEFT it moves the answers by 0.5332 nats. The problem
+            is on the serving side.
+    likely  vLLM may not be set up for the modules this adapter changes. If it was started with
+            --lora-target-modules, that list must include: every module in the adapter's
+            target_modules.
+    likely  The module names in the adapter may not line up with the served model. Run `lora-check
+            lint ADAPTER --base BASE_MODEL` to compare them. For text adapters on multimodal
+            models, use vLLM 0.33.0 or later.
+    likely  The engine may not support LoRA on this model family. Try its newest release. As a way
+            round it, merge the adapter into the model and check that with `--merged`.
 summarizer: FAIL
   reference FAIL  endpoint matches variant 'scale=0.25' (d=0.0016), not the reference (d=0.5584 to
                   the reference): the adapter applied at 0.25x its intended scale; estimated scale
                   0.25x (R2=1.00)
+  what to try
+    likely  Compare adapter_config.json in the served copy with the trained one, which has r=2,
+            lora_alpha=4.0, use_rslora=False.
 legal-v1: FAIL
   reference FAIL  endpoint matches adapter 'legal-v2' (d=0.0016), not this adapter (d=0.7212 to
                   the reference): adapters are swapped or mis-routed
+  what to try
+    likely  'legal-v1' answers as 'legal-v2'. Check the name=path pairs in --lora-modules. The
+            server says it loaded 'legal-v1' from sim://legal-v1.
+    likely  If adapters were swapped while running, restart the server and check again.
 legal-v2: FAIL
   reference FAIL  endpoint matches adapter 'legal-v1' (d=0.0016), not this adapter (d=0.7214 to
                   the reference): adapters are swapped or mis-routed
+  what to try
+    likely  'legal-v2' answers as 'legal-v1'. Check the name=path pairs in --lora-modules. The
+            server says it loaded 'legal-v2' from sim://legal-v2.
+    likely  If adapters were swapped while running, restart the server and check again.
 
 overall: FAIL
 ```
@@ -166,6 +196,13 @@ reports quote.
    accordingly. When the match fails, the closest candidate names the cause,
    and the effective scale is estimated by fitting between the stored scales.
 
+**What to try.** A failed check is followed by reasons, marked `known` when the
+measurements establish them (for example, the adapter works under PEFT, or two
+names were loaded from the same path) and `likely` when they are a known cause
+that fits. `lora-check` cannot see the server's options or logs, so a `likely`
+reason is a place to look, not a diagnosis. The options named are vLLM's or
+SGLang's, depending on `--engine`. JSON reports carry them under `advice`.
+
 ## Quick start
 
 ### 1. Check a running server (no reference needed)
@@ -205,7 +242,30 @@ The name before `=` should be the name the adapter is served under (or use
 `--api chat`. On vLLM, add `--token-ids` to `verify` so tokens are matched by
 id rather than by decoded text.
 
-### 3. Lint before you deploy
+### 3. Check a merged model
+
+If you merge the adapter into the weights before serving, the merge can go
+wrong quietly too: the original weights get served, the wrong adapter is
+merged, or its strength is off. Use the same fingerprint:
+
+```bash
+lora-check verify --base-url http://localhost:8000 \
+    --merged sql-lora --fingerprint sql-lora.fp.json
+
+# better: also give it a server with the original model
+lora-check verify --base-url http://localhost:8000 \
+    --merged sql-lora --fingerprint sql-lora.fp.json \
+    --base-server http://localhost:8001
+```
+
+`sql-lora` is the adapter's name in the fingerprint. The server's only model is
+checked; if it has several, write `--merged SERVED=sql-lora`. Without the
+original model, large mistakes still fail, but a correct merge usually ends as
+WARN: rounding (float32 against bfloat16, say) cannot then be told from a small
+merge error. APPLIED needs the original model, REFERENCE the fingerprint; the
+other checks do not apply.
+
+### 4. Lint before you deploy
 
 ```bash
 lora-check lint ./out/sql-lora --base meta-llama/Llama-3.2-3B-Instruct \
@@ -216,7 +276,7 @@ lora-check lint some-org/some-adapter          # straight from the Hub
 <!-- BEGIN demo-lint -->
 ```text
 $ lora-check lint --demo
-lora-check 0.1.0 - lint demo-adapter
+lora-check 0.2.0 - lint demo-adapter
 base: demo-base   engine rules: vllm 0.30.0   sources checked: 2026-12-28
 r=8 lora_alpha=16 use_rslora=False use_dora=False lora modules=4 ranks=[8, 16] scalings=[2.0, 4.0]
 
@@ -252,7 +312,7 @@ INFO    V108  vLLM validates only the last component of module names
 names and shapes, fetched with HTTP range requests for Hub repositories). It
 never downloads weights and never opens pickle files.
 
-### 4. Tune the probes to your adapter
+### 5. Tune the probes to your adapter
 
 The built-in probes are generic. A narrow adapter may barely react to them.
 
@@ -336,7 +396,7 @@ page was read from documentation and source, not observed.
 | Dynamic loading | `POST /v1/load_lora_adapter` with `lora_name`, `lora_path`, optional `load_inplace`; needs `VLLM_ALLOW_RUNTIME_LORA_UPDATING` ([docs](https://docs.vllm.ai/en/latest/features/lora.html)) | `POST /load_lora_adapter` with `lora_name`, `lora_path`, optional `pinned` ([docs](https://docs.sglang.io/advanced_features/lora.html)) |
 | Log-probs | `logprobs` on completions and chat, capped by `--max-logprobs` (default 20, [source](https://github.com/vllm-project/vllm/blob/main/vllm/config/model.py)) | documented for chat completions (`logprobs`, `top_logprobs`); try `--api chat` |
 | `cache_salt`, `return_tokens_as_token_ids` | request fields in the completions protocol ([source](https://github.com/vllm-project/vllm/blob/main/vllm/entrypoints/openai/completion/protocol.py)) | not known |
-| Tested with `lora-check` | v0.36.0, CPU build, completions API | **no** |
+| Tested with `lora-check` | v0.36.0, CPU build, completions API; adapters and merged models | **no** |
 
 The other tests are listed under [Evaluation](#evaluation): the bundled
 simulator, and real transformers + PEFT model arithmetic on CPU behind a small
@@ -479,13 +539,13 @@ endpoint's noise on most probes. Either it is narrow (mine better probes) or
 it is only partly applied (make a fingerprint).
 
 **REFERENCE says "base mismatch".** The endpoint's *base model* is far from
-the reference base: different weights or revision, quantisation, a chat
+the reference base: another number format (make the fingerprint with the
+server's, `--dtype bfloat16`), different weights or revision, quantisation, a chat
 template applied on one side only, or token strings that do not line up. Fix
 that first; the adapter cannot be judged against this fingerprint.
 
-**Does it work with merged adapters?** There is nothing to distinguish: a
-merged model is just a model. Fingerprint it as an adapter and compare if you
-want to confirm the merge.
+**Does it work with merged adapters?** Yes, with `verify --merged` (see
+[Check a merged model](#3-check-a-merged-model)).
 
 **Can I use it on hosted APIs?** If they expose log-probs and let you select
 the adapter by model name, yes: `--engine openai --adapter ... --base-model
@@ -511,6 +571,8 @@ contain weights.
 
 If `lora-check` helped you trust a result, please cite it: GitHub's "Cite this
 repository" button reads [CITATION.cff](https://github.com/cb-Sigma/lora-check/blob/main/CITATION.cff).
+Releases are archived on Zenodo; [10.5281/zenodo.25702709](https://doi.org/10.5281/zenodo.25702709)
+always points to the newest one.
 
 ## Contributing
 

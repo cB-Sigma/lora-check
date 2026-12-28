@@ -410,6 +410,54 @@ def _estimate_scale(
     return best if best is not None else ScaleFit(float("nan"), 0.0, 0)
 
 
+_MERGED_CAUSES = {
+    "base": ("adapter-ignored", "the adapter was not merged into the model being served"),
+    "adapter": ("wrong-adapter", "a different adapter was merged"),
+    "variant": ("wrong-application", "the adapter was merged incorrectly"),
+}
+
+
+def _judge_merged_without_base(
+    expected: Candidate, ranked: list[Candidate], clearly_better: bool, effect: float
+) -> tuple[str, str, str]:
+    """(status, summary, cause) for a merged model whose numeric offset is unknown."""
+    best = ranked[0]
+    advice = "Serve the original model too and pass --base-server to settle it"
+    if clearly_better:
+        cause, meaning = _MERGED_CAUSES[best.kind]
+        if best.scale is not None:
+            cause, meaning = "wrong-scale", f"merged at {best.scale:g}x its intended strength"
+        return (
+            "FAIL",
+            f"endpoint is much closer to {best.label} (d={best.distance:.4f}) than to the reference "
+            f"(d={expected.distance:.4f}): {meaning}",
+            cause,
+        )
+    if best.distance > max(effect, 0.5):
+        return (
+            "FAIL",
+            f"endpoint is far from every known reference (closest is {best.label} at "
+            f"d={best.distance:.4f}, adapter effect {effect:.4f}): different weights, tokenizer or "
+            "prompt template",
+            "unknown-mismatch",
+        )
+    if best is expected:
+        runner_up = ranked[1]
+        return (
+            "WARN",
+            f"closest to the reference (d={expected.distance:.4f}, next is {runner_up.label} at "
+            f"d={runner_up.distance:.4f}), but not within tolerance. Without the original model, "
+            f"rounding cannot be told from a small merge error. {advice}",
+            "offset-unknown",
+        )
+    return (
+        "WARN",
+        f"{best.label} (d={best.distance:.4f}) fits slightly better than the reference "
+        f"(d={expected.distance:.4f}), not clearly. {advice}",
+        "offset-unknown",
+    )
+
+
 def compare_to_reference(
     fingerprint: Fingerprint,
     adapter: str,
@@ -419,6 +467,7 @@ def compare_to_reference(
     abs_tolerance: float = 0.02,
     noise_multiplier: float = 3.0,
     scale_tolerance: float = 0.15,
+    merged: bool = False,
 ) -> ReferenceOutcome:
     """Decide whether the endpoint serves ``adapter`` as the fingerprint says.
 
@@ -426,6 +475,10 @@ def compare_to_reference(
     adapter; ``observed_base`` does the same for the base model and is used to
     measure the engine's numeric offset from the reference implementation
     (dtype, kernels, quantisation) so that the tolerance adapts to it.
+
+    ``merged`` says the endpoint serves the adapter merged into the weights.
+    Without ``observed_base`` the numeric offset is then unknown, so a mismatch
+    is a FAIL only when a wrong candidate explains it clearly better.
     """
     ref = fingerprint.adapters[adapter]
     key_style = detect_key_style(observed)
@@ -507,6 +560,11 @@ def compare_to_reference(
             "tokenizer or prompt template - the adapter cannot be validated against this fingerprint",
             "base-mismatch",
         )
+    if merged and observed_base is None and not (within and not clearly_better):
+        status, summary, cause = _judge_merged_without_base(
+            expected, ranked, clearly_better, effect
+        )
+        return outcome(status, summary, cause)
     if within and not clearly_better and not scale_off:
         extra = f", fitted scale {fit.scale:.2f}" if fit_trusted else ""
         return outcome(
@@ -522,14 +580,14 @@ def compare_to_reference(
         return outcome(
             "FAIL",
             f"endpoint matches the BASE model (d={best.distance:.4f}), not the adapter ({d_exp}): "
-            "the adapter is loaded but ignored",
+            + (_MERGED_CAUSES["base"][1] if merged else "the adapter is loaded but ignored"),
             "adapter-ignored",
         )
     if firm and best.kind == "adapter":
         return outcome(
             "FAIL",
             f"endpoint matches {best.label} (d={best.distance:.4f}), not this adapter ({d_exp}): "
-            "adapters are swapped or mis-routed",
+            + (_MERGED_CAUSES["adapter"][1] if merged else "adapters are swapped or mis-routed"),
             "wrong-adapter",
         )
     if firm and best.kind == "variant":

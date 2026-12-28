@@ -54,7 +54,7 @@ def _probes(args: argparse.Namespace, default: list[Probe] | None = None) -> lis
 
 def _cmd_verify(args: argparse.Namespace) -> int:
     from lora_check.report import render_verify
-    from lora_check.verify import VerifyConfig, run_verify
+    from lora_check.verify import VerifyConfig, run_verify, run_verify_merged
 
     if args.demo:
         from lora_check import demo
@@ -77,6 +77,17 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
     if not args.base_url:
         _err("verify needs --base-url (or --demo to try it against the bundled simulator)")
+        return EXIT_USAGE
+    if args.merged and (args.adapter or args.map or args.cache_salt):
+        _err(
+            "--merged checks one merged model; it does not combine with --adapter, --map or --cache-salt"
+        )
+        return EXIT_USAGE
+    if args.merged and not (args.fingerprint or args.base_server):
+        _err("--merged needs --fingerprint, --base-server or both")
+        return EXIT_USAGE
+    if args.base_server and not args.merged:
+        _err("--base-server only applies to --merged")
         return EXIT_USAGE
     fingerprint = Fingerprint.load(args.fingerprint) if args.fingerprint else None
     probes = _probes(args, fingerprint.probes if fingerprint else None)
@@ -115,34 +126,44 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         if not args.quiet:
             print(f"[{time.strftime('%H:%M:%S')}] {message}", file=sys.stderr)
 
-    with Client(
-        args.base_url,
-        api_key=api_key,
-        api=api,
-        top_logprobs=top,
-        timeout=args.timeout,
-        token_ids=args.token_ids,
-        extra_body=extra,
-    ) as client:
-        report = run_verify(
-            client,
-            VerifyConfig(
-                probes=probes,
-                adapters=args.adapter or None,
-                base_model=args.base_model,
-                adapter_model_format=args.adapter_model_format or preset["adapter_model_format"],
-                repeats=args.repeats,
-                concurrency=args.concurrency,
-                noise_multiplier=args.noise_multiplier,
-                min_delta=args.min_delta,
-                interleave=not args.no_interleave,
-                cache_salt=args.cache_salt,
-                fingerprint=fingerprint,
-                name_map=name_map,
-                reference_tolerance=args.tolerance,
-                progress=progress,
-            ),
+    def connect(url: str) -> Client:
+        return Client(
+            url,
+            api_key=api_key,
+            api=api,
+            top_logprobs=top,
+            timeout=args.timeout,
+            token_ids=args.token_ids,
+            extra_body=extra,
         )
+
+    config = VerifyConfig(
+        probes=probes,
+        adapters=args.adapter or None,
+        base_model=args.base_model,
+        adapter_model_format=args.adapter_model_format or preset["adapter_model_format"],
+        engine=args.engine,
+        repeats=args.repeats,
+        concurrency=args.concurrency,
+        noise_multiplier=args.noise_multiplier,
+        min_delta=args.min_delta,
+        interleave=not args.no_interleave,
+        cache_salt=args.cache_salt,
+        fingerprint=fingerprint,
+        name_map=name_map,
+        reference_tolerance=args.tolerance,
+        progress=progress,
+    )
+    with connect(args.base_url) as client:
+        if args.merged:
+            served, _, name = args.merged.rpartition("=")
+            if args.base_server:
+                with connect(args.base_server) as base_client:
+                    report = run_verify_merged(client, config, name, served or None, base_client)
+            else:
+                report = run_verify_merged(client, config, name, served or None)
+        else:
+            report = run_verify(client, config)
     _emit(render_verify(report, args.format, verbose=args.verbose), args.output)
     return report.exit_code(args.strict)
 
@@ -411,6 +432,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-fingerprint",
         action="store_true",
         help="with --demo: run without the reference fingerprint",
+    )
+    v.add_argument(
+        "--merged",
+        metavar="[SERVED=]NAME",
+        help="the endpoint serves one model with adapter NAME (as in the fingerprint) merged into "
+        "its weights; SERVED is its model id (default: the server's only model)",
+    )
+    v.add_argument(
+        "--base-server",
+        metavar="URL",
+        help="with --merged: endpoint serving the original, unmerged model (its id: --base-model); "
+        "the same API key is sent there",
     )
     v.add_argument(
         "--map",
