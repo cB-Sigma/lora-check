@@ -21,7 +21,7 @@ WARNING = "warning"
 INFO = "info"
 _ORDER = {ERROR: 0, WARNING: 1, INFO: 2}
 
-CHECKED = "2026-11-12"
+CHECKED = "2026-12-28"
 """Date on which the cited engine sources were last read."""
 
 ENGINES = ("vllm", "sglang")
@@ -611,7 +611,8 @@ def _lint_features(
             report.add(
                 "V104",
                 ERROR,
-                f"vLLM rejects init_lora_weights={init!r}; convert it to a plain LoRA first",
+                f"{_vllm_unsupported(version)} init_lora_weights={init!r}; convert it to a plain "
+                "LoRA first",
             )
     if vllm:
         extra = [
@@ -626,7 +627,7 @@ def _lint_features(
             if config.get(name)
         ]
         if extra:
-            report.add("V105", ERROR, f"vLLM rejects adapters using {', '.join(extra)}")
+            report.add("V105", ERROR, f"{_vllm_unsupported(version)} {', '.join(extra)}")
         ranks = [m.rank for m in modules.values() if m.rank]
         r = config.get("r")
         top = max(
@@ -650,8 +651,8 @@ def _lint_features(
                 "V108",
                 INFO,
                 "vLLM checks only the last component of module names when loading; an adapter whose "
-                "module paths do not line up with the served model class can load cleanly and never be "
-                "applied. Run `lora-check verify` after loading"
+                "module paths do not line up with the served model class, or lie outside "
+                "--lora-target-modules, can load cleanly and never be applied. Run `lora-check verify` after loading"
                 + ("" if report.base else "; pass --base to compare paths"),
             )
     if config.get("target_parameters"):
@@ -666,8 +667,19 @@ def _lint_features(
                 WARNING,
                 "expert LoRA on MoE models: reports say models not flagged as 3D-MoE need both "
                 "enable_mixed_moe_lora_format and is_3d_lora_weight (#59799), and that with data "
-                "parallelism > 1 expert deltas can be dropped or cross-applied between replicas (#61453)",
+                "parallelism > 1 expert deltas were dropped or cross-applied between replicas (#61453; "
+                "closed, with a static data-parallel LoRA mode from 0.36.0)",
             )
+
+
+def _vllm_unsupported(version: str | None) -> str:
+    """How vLLM treats PEFT features it does not implement: rejected since 0.32.0."""
+    if version and parse_version(version) < (0, 32):
+        return (
+            f"vLLM {version} loads the adapter without error but does not implement, and so serves "
+            "wrong outputs for (vllm#60223),"
+        )
+    return "vLLM (0.32.0 and later) rejects adapters using"
 
 
 def _lint_weights(
@@ -849,7 +861,8 @@ def _lint_base(
             f"the base checkpoint nests the adapted modules under an extra prefix: {prefixes}. The adapter "
             "was probably trained against a different model class than the checkpoint layout (for example "
             "a text-only class of a multimodal model). This is the situation in which vLLM was reported to "
-            "load an adapter without error and never apply it (vllm#34186): check it with `lora-check verify`.",
+            "load an adapter without error and never apply it (vllm#34186); vLLM 0.33.0 and later map "
+            "text-only names onto multimodal wrappers. Check it with `lora-check verify`.",
         )
     if adapter_extra:
         prefixes = ", ".join(f"'{p}' ({n} modules)" for p, n in sorted(adapter_extra.items()))

@@ -3,8 +3,8 @@
 **Find out whether your inference server is really applying the LoRA adapter you asked for.**
 
 [![CI](https://github.com/cb-Sigma/lora-check/actions/workflows/ci.yml/badge.svg)](https://github.com/cb-Sigma/lora-check/actions/workflows/ci.yml)
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13%20%7C%203.14-blue.svg)](pyproject.toml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/cb-Sigma/lora-check/blob/main/LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13%20%7C%203.14-blue.svg)](https://github.com/cb-Sigma/lora-check/blob/main/pyproject.toml)
 
 Multi-LoRA servers such as vLLM and SGLang can load an adapter "successfully"
 and then serve something else: plain base-model output, the adapter at the
@@ -25,9 +25,35 @@ small CLI that catches this from the outside:
 `verify` needs only an HTTP client. No GPU, no model weights.
 
 ```bash
-pip install git+https://github.com/cb-Sigma/lora-check
+pip install lora-check
 lora-check verify --demo          # try it now against the bundled simulated server
 ```
+
+## Why this matters
+
+On 2026-12-28 we gave vLLM 0.36.0 an adapter for modules it had not been
+configured to adapt. It loaded the adapter, listed it in `/v1/models`, answered
+requests for it with HTTP 200 and logged no warning. Every answer was the plain
+base model's. This is known upstream
+([vllm#55193](https://github.com/vllm-project/vllm/issues/55193)), and vLLM
+settled on a debug-level message rather than an error, because in some
+distributed setups a worker can rightly have nothing to apply.
+
+If you were evaluating a fine-tune on that server, you would have measured the
+base model and reported it as the fine-tune. `lora-check` was run against the
+same server, holding six adapters, four of them broken on purpose:
+
+| Adapter | vLLM | `lora-check` |
+|---|---|---|
+| two healthy adapters | loaded | PASS |
+| one for modules the server does not adapt | loaded, no warning | **FAIL**: "the adapter has no effect" |
+| one served at a quarter of its strength | loaded | **FAIL**: "applied at 0.25x its intended scale" |
+| two served under each other's names | loaded | **FAIL**: "swapped or mis-routed" |
+
+The last two rows need a reference fingerprint. The setup is small: a 135M
+model on a CPU build of vLLM, adapters with random weights, and the last two
+faults made by hand. The full output, limits and a script to repeat it are in
+[docs/real-vllm.md](https://github.com/cb-Sigma/lora-check/blob/main/docs/real-vllm.md).
 
 ## What it looks like
 
@@ -78,18 +104,24 @@ every check.
 
 ## The failures this is built for
 
-Each of these is an upstream report we read (on 2026-11-12) before designing a
-check. Statuses are as of that date; follow the links for the current state.
+Each of these is an upstream report we read. Statuses are as of 2026-12-28;
+follow the links for the current state. Individual bugs get fixed, and new ones
+of the same kind keep arriving.
 
 | Failure | Upstream report | What `lora-check` does about it |
 |---|---|---|
-| Adapter loads, output is byte-identical to base, because module-name prefixes do not match the served model class | [vllm#34186](https://github.com/vllm-project/vllm/issues/34186) (open): "silently produce output identical to the base model" | `verify` APPLIED fails; `lint --base` flags the prefix mismatch (`L043`) |
+| Adapter loads, output is byte-identical to base, because module-name prefixes do not match the served model class | [vllm#34186](https://github.com/vllm-project/vllm/issues/34186) (closed Nov 2026; text-only names are mapped onto multimodal models from v0.33.0): "silently produce output identical to the base model" | `verify` APPLIED fails; `lint --base` flags the prefix mismatch (`L043`) |
+| Adapter targets nothing the server was configured to adapt, and the base model answers | [vllm#55193](https://github.com/vllm-project/vllm/issues/55193) (closed Sep 2026 with a debug-level log message; still silent by default in v0.36.0, [observed](https://github.com/cb-Sigma/lora-check/blob/main/docs/real-vllm.md)) | `verify` APPLIED fails |
+| Adapters on Phi-3, Phi-4 and StarCoder packed projections are ignored | [vllm#77599](https://github.com/vllm-project/vllm/pull/77599) (open fix, Dec 2026) | `verify` APPLIED fails when nothing else in the adapter applies; otherwise `--fingerprint` |
+| Adapter ignored when its request shares a batch with a base-model request | [vllm#67786](https://github.com/vllm-project/vllm/issues/67786) (fixed Nov 2026) | `verify` STABLE: mixed traffic must not change answers |
+| Adapters using PEFT features the engine lacks load and give wrong output | [vllm#60223](https://github.com/vllm-project/vllm/issues/60223) (closed Oct 2026; rejected from v0.32.0) | `lint` rules `V104`/`V105`; `verify --fingerprint` |
+| `/v1/responses` accepts an adapter name and answers with the base model | [sglang#47661](https://github.com/sgl-project/sglang/pull/47661) (open fix) | not covered: `verify` probes the completions and chat endpoints |
 | Adapter loads and is ignored on a specific model family | [vllm#41754](https://github.com/vllm-project/vllm/issues/41754) (open; Gemma 4 with Unsloth adapters, several root causes in the thread) | `verify` APPLIED fails |
 | `rank_pattern` / `alpha_pattern` ignored: one `lora_alpha/r` for every module | [vllm#59799](https://github.com/vllm-project/vllm/issues/59799) (reported on 0.30.0; per-module scaling is present in the source from tag v0.32.0) | `lint` rule `V107`; `verify --fingerprint` matches the stored `patterns-ignored` variant |
 | rsLoRA scale not applied | [vllm#10798](https://github.com/vllm-project/vllm/issues/10798) (closed; 0.6.4.post1) | `lint` rules `L021`/`V110`/`S203`; `verify --fingerprint` matches the `rslora-ignored` variant |
-| One data-parallel replica's LoRA state applied to another replica's tokens (MoE expert LoRA, DP > 1) | [vllm#61453](https://github.com/vllm-project/vllm/issues/61453) (open) | `verify` STABLE: answers must not change under interleaved and concurrent traffic; `--fingerprint` for the idle-peer case |
-| Prefix cache reused across LoRA weights that share a name | [vllm#30931](https://github.com/vllm-project/vllm/issues/30931) (open; the maintainer states it affects offline use, not the online server) | `verify --cache-salt` and `--fingerprint` |
-| Umbrella tracker for LoRA correctness in RL training loops | [vllm#48297](https://github.com/vllm-project/vllm/issues/48297) (RFC, open) | Its acceptance criteria ("accepted adapter tensors take effect", "adapter identity stays isolated") are what `verify` tests from outside |
+| One data-parallel replica's LoRA state applied to another replica's tokens (MoE expert LoRA, DP > 1) | [vllm#61453](https://github.com/vllm-project/vllm/issues/61453) (closed Dec 2026; a static mode for this setup is in v0.36.0) | `verify` STABLE: answers must not change under interleaved and concurrent traffic; `--fingerprint` for the idle-peer case |
+| Prefix cache reused across LoRA weights that share a name | [vllm#30931](https://github.com/vllm-project/vllm/issues/30931) (closed Nov 2026; the maintainer states it affects offline use, not the online server) | `verify --cache-salt` and `--fingerprint` |
+| Umbrella tracker for LoRA correctness in RL training loops | [vllm#48297](https://github.com/vllm-project/vllm/issues/48297) (RFC, closed Dec 2026, continued in [#70525](https://github.com/vllm-project/vllm/issues/70525)) | Its acceptance criteria ("accepted adapter tensors take effect", "adapter identity stays isolated") are what `verify` tests from outside |
 
 Separately, a NeurIPS 2026 workshop paper,
 [*Same Command, Different Answer*](https://neurips.cc/virtual/2026/171257),
@@ -113,7 +145,7 @@ reports quote.
    more than the threshold. If no single probe does, a second, more sensitive
    test looks for a difference that is *consistent across repeats* even though
    it is below the per-request noise (a cross-validated inner product, see
-   [docs/how-it-works.md](docs/how-it-works.md)). Still nothing: **FAIL**, the
+   [docs/how-it-works.md](https://github.com/cb-Sigma/lora-check/blob/main/docs/how-it-works.md)). Still nothing: **FAIL**, the
    headline failure.
 3. **DISTINCT.** The same test between every pair of adapters. Two names that
    behave identically usually mean the same weights are being served twice.
@@ -160,7 +192,7 @@ base model (CPU is fine for small models):
 
 ```bash
 pip install torch            # pick the build for your machine first
-pip install "lora-check[fingerprint] @ git+https://github.com/cb-Sigma/lora-check"
+pip install "lora-check[fingerprint]"
 
 lora-check fingerprint --base meta-llama/Llama-3.2-3B-Instruct \
     --adapter sql-lora=./out/sql-lora -o sql-lora.fp.json
@@ -185,7 +217,7 @@ lora-check lint some-org/some-adapter          # straight from the Hub
 ```text
 $ lora-check lint --demo
 lora-check 0.1.0 - lint demo-adapter
-base: demo-base   engine rules: vllm 0.30.0   sources checked: 2026-11-12
+base: demo-base   engine rules: vllm 0.30.0   sources checked: 2026-12-28
 r=8 lora_alpha=16 use_rslora=False use_dora=False lora modules=4 ranks=[8, 16] scalings=[2.0, 4.0]
 
 ERROR   V107  vLLM applied one lora_alpha/r scale to every module
@@ -198,8 +230,8 @@ WARNING L043  adapter and base module paths differ by a prefix
         'language_model.' (4 modules). The adapter was probably trained against a different
         model class than the checkpoint layout (for example a text-only class of a
         multimodal model). This is the situation in which vLLM was reported to load an
-        adapter without error and never apply it (vllm#34186): check it with `lora-check
-        verify`.
+        adapter without error and never apply it (vllm#34186); vLLM 0.33.0 and later map
+        text-only names onto multimodal wrappers. Check it with `lora-check verify`.
 INFO    L020  per-module scaling differs (rank_pattern / alpha_pattern)
         rank_pattern/alpha_pattern present: 2 module(s) have a scale different from
         lora_alpha/r = 2 (by factors 2x), e.g. model.layers.0.self_attn.v_proj,
@@ -207,8 +239,9 @@ INFO    L020  per-module scaling differs (rank_pattern / alpha_pattern)
         source (docs): https://huggingface.co/docs/peft/main/en/package_reference/lora
 INFO    V108  vLLM validates only the last component of module names
         vLLM checks only the last component of module names when loading; an adapter whose
-        module paths do not line up with the served model class can load cleanly and never
-        be applied. Run `lora-check verify` after loading
+        module paths do not line up with the served model class, or lie outside --lora-
+        target-modules, can load cleanly and never be applied. Run `lora-check verify` after
+        loading
         source (issue): https://github.com/vllm-project/vllm/issues/34186
 
 1 error(s), 1 warning(s), 2 note(s)
@@ -234,7 +267,7 @@ lora-check verify --base-url ... --fingerprint a.fp.json
 ```yaml
 - name: Verify LoRA serving
   run: |
-    pip install git+https://github.com/cb-Sigma/lora-check
+    pip install lora-check
     lora-check verify --base-url "$ENDPOINT" --fingerprint adapters.fp.json \
         --format markdown --output "$GITHUB_STEP_SUMMARY" --strict
 ```
@@ -242,13 +275,13 @@ lora-check verify --base-url ... --fingerprint a.fp.json
 Exit codes: `0` healthy, `1` at least one check failed (with `--strict`, also
 on warnings), `2` the run could not be completed (endpoint unreachable, no
 log-probs, bad arguments). A complete example is in
-[examples/github-actions.yml](examples/github-actions.yml).
+[examples/github-actions.yml](https://github.com/cb-Sigma/lora-check/blob/main/examples/github-actions.yml).
 
 ## Lint rules
 
 Engine rules state how a specific engine treats a feature. Every one cites
 where that was read; "source" means the engine's code on its main branch on
-2026-11-12, which can change. `lora-check lint --list-rules` prints this table.
+2026-12-28, which can change. `lora-check lint --list-rules` prints this table.
 
 <!-- BEGIN rules -->
 | Rule | Applies to | What it flags | Source |
@@ -291,9 +324,10 @@ where that was read; "source" means the engine's code on its main branch on
 
 ## Engine notes
 
-**Nothing in this project has been run against a real vLLM or SGLang server.**
-No GPU was available during development. Engine behaviour below was read from
-documentation and source, not observed.
+`verify` has been run against one real engine, vLLM 0.36.0 on CPU
+([docs/real-vllm.md](https://github.com/cb-Sigma/lora-check/blob/main/docs/real-vllm.md)). **It has not been run against SGLang,
+or against any engine on a GPU.** Behaviour below that is not linked to that
+page was read from documentation and source, not observed.
 
 | | vLLM | SGLang |
 |---|---|---|
@@ -302,9 +336,9 @@ documentation and source, not observed.
 | Dynamic loading | `POST /v1/load_lora_adapter` with `lora_name`, `lora_path`, optional `load_inplace`; needs `VLLM_ALLOW_RUNTIME_LORA_UPDATING` ([docs](https://docs.vllm.ai/en/latest/features/lora.html)) | `POST /load_lora_adapter` with `lora_name`, `lora_path`, optional `pinned` ([docs](https://docs.sglang.io/advanced_features/lora.html)) |
 | Log-probs | `logprobs` on completions and chat, capped by `--max-logprobs` (default 20, [source](https://github.com/vllm-project/vllm/blob/main/vllm/config/model.py)) | documented for chat completions (`logprobs`, `top_logprobs`); try `--api chat` |
 | `cache_salt`, `return_tokens_as_token_ids` | request fields in the completions protocol ([source](https://github.com/vllm-project/vllm/blob/main/vllm/entrypoints/openai/completion/protocol.py)) | not known |
-| Tested with `lora-check` | **no** | **no** |
+| Tested with `lora-check` | v0.36.0, CPU build, completions API | **no** |
 
-What *has* been tested is listed under [Evaluation](#evaluation): the bundled
+The other tests are listed under [Evaluation](#evaluation): the bundled
 simulator, and real transformers + PEFT model arithmetic on CPU behind a small
 test server.
 
@@ -389,8 +423,8 @@ behaviour under a real engine's batching, quantisation or caching.
   on inputs unlike the probes can look weak or absent. Use `mine`.
 - **A consistently contaminated prefix cache is invisible to black-box
   repetition**, because every repeat hits the same cache entry. It takes
-  `--cache-salt` (vLLM only, and not yet tried on a real server) or a
-  fingerprint.
+  `--cache-salt` (vLLM only; on a real server it has only been tried on a
+  healthy cache) or a fingerprint.
 - **Top-K only.** Differences confined to tokens outside the top-K are not
   seen. Hosted APIs that cap `top_logprobs` at 5 give less signal.
 - **Token text can be ambiguous.** Fingerprints store token ids and decoded
@@ -410,7 +444,7 @@ behaviour under a real engine's batching, quantisation or caching.
 
 ## Related work
 
-We searched GitHub, PyPI and the web (November 2026) for tools that verify
+We searched GitHub, PyPI and the web (November and December 2026) for tools that verify
 LoRA application on a served endpoint and found none with that purpose. The
 closest things we know of:
 
@@ -463,8 +497,8 @@ contain weights.
 
 ## Roadmap
 
-- Validation against real vLLM and SGLang servers, with recorded results per
-  engine version.
+- Validation against SGLang and against engines on GPUs, with recorded results
+  per engine version.
 - A text-generation fallback for endpoints without log-probs.
 - `prompt_logprobs`-based probing to cover more token positions per request.
 - Reload workflows: verify, hot-swap through the engine's load endpoint,
@@ -473,11 +507,16 @@ contain weights.
   sourced.
 - Multimodal probes.
 
+## Citing
+
+If `lora-check` helped you trust a result, please cite it: GitHub's "Cite this
+repository" button reads [CITATION.cff](https://github.com/cb-Sigma/lora-check/blob/main/CITATION.cff).
+
 ## Contributing
 
 Bug reports with a `--format json` report attached are the most useful thing
 you can send, especially from real engines. See
-[CONTRIBUTING.md](CONTRIBUTING.md). New lint rules must cite a source.
+[CONTRIBUTING.md](https://github.com/cb-Sigma/lora-check/blob/main/CONTRIBUTING.md). New lint rules must cite a source.
 
 ## Disclaimer and licence
 
@@ -485,4 +524,4 @@ you can send, especially from real engines. See
 or sponsored by the vLLM project, the SGLang project or Hugging Face; their
 names are used only to describe compatibility.
 
-Licensed under the [Apache License 2.0](LICENSE).
+Licensed under the [Apache License 2.0](https://github.com/cb-Sigma/lora-check/blob/main/LICENSE).

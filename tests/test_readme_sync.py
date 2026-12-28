@@ -45,10 +45,10 @@ def test_demo_output_is_deterministic() -> None:
     assert first == second
 
 
-def test_readme_makes_no_unpublished_claims() -> None:
+def test_readme_install_command_and_simulation_label() -> None:
     if not README.exists():
         pytest.skip("README.md not shipped with this install")
     text = README.read_text(encoding="utf-8")
-    assert "pip install git+https://github.com/cb-Sigma/lora-check" in text
-    assert "img.shields.io/pypi" not in text
+    assert "pip install lora-check\n" in text
+    assert "git+https" not in text
     assert "SIMULATED" in text

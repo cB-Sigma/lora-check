@@ -335,3 +335,16 @@ def test_hub_source_handles_servers_without_range_support(make_adapter: MakeAdap
     source: Any = HubSource("org/adapter", revision="v1", transport=httpx.MockTransport(handler))
     assert source.label == "org/adapter@v1"
     assert len(source.tensors("adapter_model.safetensors")) == 8
+
+
+def test_vllm_unsupported_features_were_silent_before_0_32(make_adapter: MakeAdapter) -> None:
+    path = make_adapter(config={"lora_bias": True, "init_lora_weights": "pissa"})
+    for version, expected in (
+        ("0.31.0", "without error"),
+        ("0.32.0", "rejects"),
+        (None, "rejects"),
+    ):
+        found = _lint(path, engine="vllm", version=version).findings
+        messages = [f.message for f in found if f.rule in ("V104", "V105")]
+        assert len(messages) == 2
+        assert all(expected in message for message in messages)

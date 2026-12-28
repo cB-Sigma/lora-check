@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "If you use lora-check in your work, please cite it as below."
+type: software
+title: "lora-check: verify that an inference server applies the LoRA adapter you asked for"
+abstract: >-
+  A command line tool that checks from the outside whether an inference server
+  such as vLLM or SGLang really applies a LoRA adapter, using next-token
+  log-probabilities, reference fingerprints made with transformers and PEFT,
+  and static checks of adapter files.
+authors:
+  - family-names: Gautam
+    given-names: Abhinav
+version: 0.1.0
+date-released: "2026-12-28"
+license: Apache-2.0
+repository-code: "https://github.com/cB-Sigma/lora-check"
+keywords:
+  - LoRA
+  - PEFT
+  - vLLM
+  - SGLang
+  - large language models
+  - inference
+  - reproducibility

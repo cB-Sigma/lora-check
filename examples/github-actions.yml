@@ -20,7 +20,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
-      - run: pip install git+https://github.com/cb-Sigma/lora-check
+      - run: pip install lora-check
       - name: Lint the adapter that is about to be deployed
         run: lora-check lint ./adapters/sql-lora --engine vllm --engine-version "$VLLM_VERSION"
         env:

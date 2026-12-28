@@ -1,8 +1,10 @@
 # Engine facts and where they come from
 
 Everything `lora-check` assumes about an engine is listed here with its
-source. All pages and files were read on **2026-11-12**; "source" means the
-main branch on that day. **None of it was observed on a running engine.**
+source. All pages and files were read on 2026-11-12, and the LoRA loaders and
+issues again on **2026-12-28** (vLLM at tag v0.36.0, SGLang on main). What was
+observed on a running vLLM is in [real-vllm.md](real-vllm.md); nothing was
+observed on a running SGLang.
 
 ## vLLM
 
@@ -16,6 +18,10 @@ main branch on that day. **None of it was observed on a running engine.**
 | `max_logprobs` defaults to 20; `logprobs_mode` defaults to `raw_logprobs` | [`vllm/config/model.py`](https://github.com/vllm-project/vllm/blob/main/vllm/config/model.py) |
 | Completion requests accept `cache_salt` and `return_tokens_as_token_ids` | [`completion/protocol.py`](https://github.com/vllm-project/vllm/blob/main/vllm/entrypoints/openai/completion/protocol.py) |
 | Load-time rejections: DoRA, adapter `bias`, `lora_bias`, `modules_to_save` other than `classifier`/`score`, base-modifying `init_lora_weights`, aLoRA, `layer_replication`, BD-LoRA, QALoRA, rank above `max_lora_rank` | [`vllm/lora/peft_helper.py`](https://github.com/vllm-project/vllm/blob/main/vllm/lora/peft_helper.py) |
+| `lora_bias`, base-modifying `init_lora_weights`, aLoRA, `layer_replication`, BD-LoRA and QALoRA were loaded without error and served wrong up to v0.31.0; the rejection is present at tag v0.32.0 and later | the same file at those tags; [#60223](https://github.com/vllm-project/vllm/issues/60223) |
+| Text-only module names (`model.layers.*`) are mapped onto the language model of multimodal wrappers from tag v0.33.0 | [`model_manager.py`](https://github.com/vllm-project/vllm/blob/main/vllm/lora/model_manager.py); [#62224](https://github.com/vllm-project/vllm/pull/62224) |
+| An adapter that applies no weights still activates; vLLM writes a debug-level message | `model_manager.py`; [#55310](https://github.com/vllm-project/vllm/pull/55310) |
+| Static LoRA mode for MoE models with data parallelism: `dp_manager.py` is present from tag v0.36.0 | [#73030](https://github.com/vllm-project/vllm/pull/73030) |
 | Per-module `rank_pattern`/`alpha_pattern` scaling: absent from `peft_helper.py` at tags v0.30.0 and v0.31.0, present at v0.32.0 and later | the same file at those tags; [#59799](https://github.com/vllm-project/vllm/issues/59799) |
 | rsLoRA is read (`use_rslora`) on main; it was not supported in 0.6.4.post1 | `peft_helper.py`; [#10798](https://github.com/vllm-project/vllm/issues/10798) |
 
@@ -37,14 +43,17 @@ Notes on reading them fairly:
 - #41754 collects several distinct causes (a dense-model bug tracked
   elsewhere, an MoE expert-name mapping problem). The common symptom, output
   identical to base, is what `verify` tests.
-- For #34186 and #61453 no merged fix was visible on the issue pages on the
-  date above. That is not the same as "still broken in the latest release".
+- #34186 was closed on 2026-11-30 and #61453 on 2026-12-15, each with a comment
+  naming the pull requests that resolve it. We read those pull requests'
+  descriptions; we did not reproduce either bug or its fix.
+- #59799 and #41754 were still open on 2026-12-28. For #59799 per-module
+  scaling is in the source from v0.32.0.
 
 ## SGLang
 
 | Fact | Source |
 |---|---|
-| `--enable-lora`, `--lora-paths` (`path`, `name=path` or JSON), `--max-loras-per-batch`, `--max-lora-rank`, `--lora-target-modules` | [LoRA docs](https://docs.sglang.io/advanced_features/lora.html) |
+| `--enable-lora`, `--lora-paths` (`path`, `name=path` or JSON), `--max-device-loras` (formerly `--max-loras-per-batch`), `--max-lora-rank`, `--lora-target-modules` | [LoRA docs](https://docs.sglang.io/advanced_features/lora.html) |
 | An adapter is selected with `model` = `base-model:adapter-name`; `lora_path` in the body also works and loses if both are given | [OpenAI API docs](https://docs.sglang.io/basic_usage/openai_api_completions.html) |
 | `/v1/models` lists loaded adapters with `parent` and `root` | [`http_server.py`](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/entrypoints/http_server.py) (not stated in the docs) |
 | `POST /load_lora_adapter` (`lora_name`, `lora_path`, `pinned`), `/unload_lora_adapter` | LoRA docs |
